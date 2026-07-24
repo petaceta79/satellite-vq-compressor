@@ -1,0 +1,10 @@
+/home/norman/Escritorio/algoritmo compresion/fase2_maxError/ejemplo_vqim/AnnualCrop_181.vqim
+/home/norman/Escritorio/algoritmo compresion/fase2_maxError/ejemplo_vqim/Forest_1067.vqim
+/home/norman/Escritorio/algoritmo compresion/fase2_maxError/ejemplo_vqim/HerbaceousVegetation_1593.vqim
+/home/norman/Escritorio/algoritmo compresion/fase2_maxError/ejemplo_vqim/Highway_1117.vqim
+/home/norman/Escritorio/algoritmo compresion/fase2_maxError/ejemplo_vqim/Industrial_1488.vqim
+/home/norman/Escritorio/algoritmo compresion/fase2_maxError/ejemplo_vqim/Pasture_866.vqim
+/home/norman/Escritorio/algoritmo compresion/fase2_maxError/ejemplo_vqim/PermanentCrop_1398.vqim
+/home/norman/Escritorio/algoritmo compresion/fase2_maxError/ejemplo_vqim/Residential_1656.vqim
+/home/norman/Escritorio/algoritmo compresion/fase2_maxError/ejemplo_vqim/River_1015.vqim
+/home/norman/Escritorio/algoritmo compresion/fase2_maxError/ejemplo_vqim/SeaLake_1528.vqim

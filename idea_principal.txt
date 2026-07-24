@@ -1,0 +1,459 @@
+==================================================================
+IDEA PRINCIPAL Y FUNCIONAMIENTO GENERAL
+Compresion de datos por Cuantizacion Vectorial + Huffman
+(caso particular: imagenes de satelite)
+==================================================================
+
+1. IDEA CENTRAL
+------------------------------------------------------------------
+Comprimir datos explotando dos tipos de redundancia a la vez:
+
+  a) La redundancia espacial dentro de una misma captura (zonas
+     planas, bordes, texturas que se repiten).
+  b) La redundancia ENTRE capturas distintas de la misma fuente
+     (mismo sensor, misma mision), que suelen compartir el mismo
+     tipo de patrones locales aunque muestren escenas diferentes.
+
+En vez de comprimir dato a dato (como Huffman clasico, que solo
+mira frecuencia de valores individuales), se comprime por BLOQUES
+de datos contiguos. Cada bloque se sustituye por el patron mas
+parecido de un diccionario (codebook) entrenado de antemano, y se
+transmite solo el codigo de ese patron. Esto es una perdida
+controlada (los patrones no son identicos, son "el mas parecido
+dentro de un umbral de error"), pero permite ratios de compresion
+mucho mayores que un compresor generico.
+
+Esta tecnica tiene nombre en la literatura: Cuantizacion Vectorial
+(Vector Quantization, VQ), combinada con codificacion entropica
+(Huffman) sobre los indices del diccionario. Lo especifico de este
+proyecto es entrenar el diccionario con datos del propio sensor y
+mision (no un diccionario generico), lo cual permite superar a un
+compresor de proposito general en este caso particular.
+
+El algoritmo en si es generico (aplicable a cualquier fuente de
+datos con estructura local repetitiva: imagenes, series temporales,
+datos volumetricos...). Este documento explica primero la idea en
+general y despues senala explicitamente donde entra el caso
+concreto de las imagenes.
+
+
+2. LOS DOS COMPONENTES: VQ + HUFFMAN
+------------------------------------------------------------------
+- VQ (con perdida): agrupa bloques de datos parecidos y los
+  sustituye por un unico representante (centroide). Es donde se
+  pierde algo de calidad, de forma controlada.
+
+- Huffman (sin perdida adicional): una vez que cada bloque es ya
+  solo un indice dentro del diccionario, se codifican esos indices
+  con longitud variable segun su frecuencia de aparicion: los
+  patrones mas comunes ocupan menos bits. Esto no anade perdida,
+  solo exprime mejor el espacio ya reducido por el VQ.
+
+
+3. LA VENTANA: SU FORMA DEPENDE DEL SENSOR
+------------------------------------------------------------------
+Antes de hablar de vectores hay que fijar un punto importante: la
+"ventana" (el grupo de datos contiguos que se convierte en un
+vector) tiene una GEOMETRIA que depende de como esta organizada
+espacialmente la fuente de datos. No siempre es un cuadrado — eso
+es especifico del caso de imagenes 2D. En general:
+
+  - Sensor lineal / serie temporal (1 dimension espacial):
+    la ventana es un SEGMENTO de N muestras consecutivas.
+    Ej.: un espectrometro, un escaner de barrido tipo push-broom
+    que da una linea de valores, o cualquier senal 1D.
+
+  - Imagen (2 dimensiones espaciales) — EL CASO DE ESTE PROYECTO:
+    la ventana es un CUADRADO (o rectangulo) de lado window_size.
+    Ej.: una foto de satelite, tanto en infrarrojo (1 canal) como
+    en RGB (3 canales).
+
+  - Datos volumetricos (3 dimensiones espaciales):
+    la ventana es un CUBO de lado window_size.
+    Ej.: un cubo hiperespectral tratado como volumen espacial, o
+    datos tipo TAC/CT en imagen medica.
+
+La forma general es: la ventana es un hipercubo de lado
+window_size en un espacio de D dimensiones ESPACIALES, donde D lo
+fija el tipo de sensor (D=1 linea, D=2 imagen, D=3 volumen...). El
+algoritmo de fondo (extraer vectores, comparar, agrupar con
+clustering, codificar con Huffman) es el mismo para cualquier D;
+lo unico que cambia es como se recorren los datos para construir
+cada vector.
+
+Este proyecto se centra en D=2 (imagenes), porque es el caso de la
+mision del satelite, pero el razonamiento no depende de esa
+eleccion.
+
+
+4. LOS CANALES: UNA DIMENSION APARTE, QUE NUNCA SE VENTANEA
+------------------------------------------------------------------
+Los canales (nivel de gris, RGB, bandas multiespectrales...) son
+conceptualmente distintos de la geometria de la ventana explicada
+arriba: no se recorren con una ventana deslizante, simplemente se
+concatenan todos los canales de cada punto espacial dentro del
+vector. El numero de canales es un parametro, no algo fijo:
+
+  - Sensor de 1 canal (infrarrojo, escala de grises), imagen 2D:
+    ventana 4x4 -> vector de 4*4*1 = 16 valores.
+
+  - Sensor RGB (3 canales), imagen 2D:
+    ventana 4x4 -> vector de 4*4*3 = 48 valores.
+
+  - Sensor multiespectral de N canales (ej. 6 bandas), imagen 2D:
+    ventana 4x4 -> vector de 4*4*6 = 96 valores.
+
+La formula general de la dimension del vector combina las dos
+ideas anteriores (geometria de la ventana + canales):
+
+    dimension_del_vector = (window_size ^ D) * channels
+
+donde D es el numero de dimensiones espaciales del sensor (1, 2,
+3...) y channels es el numero de canales en cada punto. Para el
+caso de imagenes de este proyecto, D=2 siempre, y channels es el
+parametro que cambia segun el sensor (1 para infrarrojo, 3 para
+RGB, o cualquier N para multiespectral). Cambiar de sensor dentro
+del mismo D es solo cambiar el parametro channels, no rehacer el
+algoritmo; cambiar de D (por ejemplo, para adaptar el mismo
+esquema a un sensor lineal en vez de una camara) implica cambiar
+como se recorre la ventana, pero no la logica de clustering ni de
+Huffman que viene despues.
+
+Importante en cualquier caso: el vector se construye SIEMPRE con
+datos contiguos de una misma ventana fisica, sea cual sea su
+forma. Nunca se mezclan datos lejanos entre si. Esto garantiza que
+el patron capturado sea una estructura local real (un borde, una
+textura, una forma de onda), no una coincidencia estadistica sin
+sentido fisico.
+
+
+5. LAS DOS FASES DEL SISTEMA
+------------------------------------------------------------------
+FASE OFFLINE (entrenamiento, una sola vez, en tierra):
+  1. Se recopila un corpus de capturas representativas del sensor
+     y la mision.
+  2. Se recorre cada captura con ventanas de la forma y tamano
+     fijados (cuadrados para imagenes, segmentos para senales 1D,
+     etc.) y se extrae un vector por cada ventana.
+  3. Se agrupan todos los vectores con un algoritmo de clustering
+     (k-means o LBG), obteniendo K centroides: los patrones mas
+     representativos del corpus.
+  4. Se cuenta la frecuencia de uso de cada centroide y se
+     construye una codificacion Huffman sobre esos K simbolos.
+  5. Se guarda el resultado (centroides + frecuencias) en un
+     fichero de codebook, que se distribuye tanto al satelite
+     como a la estacion de tierra. Esto se hace una unica vez.
+
+FASE ONLINE (operacion normal, rapida):
+  - Compresion (a bordo, satelite): para cada bloque de la captura
+    nueva, se busca el centroide mas cercano del codebook ya
+    entrenado y se emite su codigo Huffman. No hay entrenamiento
+    en tiempo real, solo busqueda + codificacion.
+  - Descompresion (en tierra): se decodifica Huffman para
+    recuperar el indice de cada bloque, y se reconstruye la
+    captura consultando directamente el centroide correspondiente
+    en la tabla. Es una operacion muy barata (solo lectura de
+    tabla), ideal para procesar muchas imagenes rapido durante
+    una ventana de contacto corta.
+
+
+6. REFINAMIENTOS DISCUTIDOS (mas alla de la version basica)
+------------------------------------------------------------------
+6.1 Normalizacion por offset
+    Antes de comparar o codificar un bloque, se le resta su valor
+    minimo (offset = min(bloque)). Esto separa la FORMA de un
+    patron (textura, borde) de su NIVEL DE BRILLO absoluto, que
+    varia mucho entre escenas (hora del dia, angulo solar,
+    temperatura de fondo en infrarrojo). Con esto, el codebook
+    necesita muchos menos centroides para el mismo nivel de error,
+    porque ya no tiene que aprender una copia de cada patron para
+    cada nivel de brillo posible. El offset se transmite aparte,
+    junto al codigo del patron.
+
+    Variante mas agresiva (Gain-Shape VQ): ademas de restar el
+    minimo, se divide por el rango (max - min) del bloque, para
+    separar tambien el CONTRASTE del patron. Anade una perdida
+    extra a controlar, pero comprime aun mejor en escenas con
+    mucha variacion de contraste.
+
+    Codificacion eficiente del offset: en vez de transmitir el
+    offset en crudo (caro si el sensor es de 12-16 bits), se
+    codifica de forma diferencial (DPCM) respecto al offset del
+    bloque anterior, aprovechando que zonas fisicas contiguas
+    suelen tener niveles de brillo/temperatura parecidos. La
+    diferencia resultante, tipicamente pequena, se comprime bien
+    con Huffman o codificacion de Rice.
+
+6.2 Multi-resolucion (quadtree, en el caso 2D)
+    No toda la captura necesita el mismo nivel de detalle. Se
+    prueba primero un bloque grande (ej. 8x8 o 16x16) contra un
+    codebook de ese tamano; si el error de reconstruccion supera
+    el umbral aceptado, el bloque se subdivide (ej. en 4 bloques
+    de 4x4, en el caso de imagenes) y se prueba de nuevo con un
+    codebook mas fino. Esto concentra el gasto de bits donde
+    realmente hace falta detalle (bordes, texturas) y ahorra mucho
+    en zonas homogeneas (cielo, mar en calma). En sensores 1D el
+    equivalente seria un "bintree" (subdividir un segmento en dos
+    mitades en vez de en cuatro cuadrantes).
+
+6.3 Codebooks posicionales (opcional)
+    En una mision de orbita fija, el contenido tipico de cada
+    franja de la captura suele ser consistente (ej. horizonte
+    siempre arriba, terreno siempre abajo). Se pueden entrenar
+    codebooks distintos segun la posicion del bloque dentro del
+    encuadre, en lugar de uno global, para especializar mejor cada
+    diccionario. Anade memoria pero puede mejorar la precision.
+
+6.4 Modo de escape
+    Ningun corpus de entrenamiento cubre absolutamente todos los
+    casos. Si un bloque no tiene ningun centroide cercano dentro
+    del umbral de error (por ejemplo, una anomalia real: un
+    incendio, un evento termico raro), se reserva un codigo
+    especial de "escape" que transmite ese bloque sin comprimir
+    (o con compresion sin perdida mas conservadora). Esto evita
+    perder precisamente los eventos mas interesantes por forzarlos
+    a encajar en un patron que no les corresponde.
+
+
+7. POR QUE ENCAJA CON EL CASO DE USO (satelite, ventanas de
+   contacto limitadas)
+------------------------------------------------------------------
+- El coste computacional caro (entrenar el codebook) se paga una
+  sola vez, en tierra, sin restriccion de tiempo real.
+- La compresion a bordo es barata (busqueda en un codebook de
+  tamano fijo por bloque), asumible por hardware limitado.
+- La descompresion en tierra es practicamente instantanea (solo
+  lookup de tabla), lo que permite procesar muchas imagenes en
+  poco tiempo de contacto.
+- El codebook se sube una unica vez; no hace falta retransmitirlo
+  en cada ventana de contacto, todo el ancho de banda se dedica a
+  datos de imagen.
+- Un diferencial temporal entre fotos consecutivas (como en video)
+  se descarto: al haber tiempo entre capturas y desplazamiento
+  orbital, las escenas consecutivas no comparten pixeles
+  alineados, y registrar geometricamente las imagenes seria mas
+  caro que todo el esquema VQ. El propio VQ ya cubre esa idea de
+  "aprovechar la similitud entre fotos", pero a nivel de patrones
+  estadisticos (formas, texturas tipicas del sensor) en lugar de
+  a nivel de pixeles literales alineados, lo cual funciona igual
+  de bien entre fotos separadas por minutos, horas o dias.
+
+
+8. RELACION CON EL ESTADO DEL ARTE (contexto honesto)
+------------------------------------------------------------------
+El concepto base (VQ + Huffman entrenado con imagenes de satelite)
+no es nuevo: existen trabajos publicados que hacen exactamente
+esto (entrenar un codebook LBG con imagenes de un dia de satelite
+Landsat y aplicarlo a imagenes de otro dia; uso de VQ a bordo del
+satelite ENVISAT para datos de radar). El valor de este proyecto
+no esta en inventar una tecnica nueva, sino en la especializacion
+completa para un sensor y mision concretos (geometria de ventana
+adaptable, canales configurables, normalizacion, quadtree,
+codebooks posicionales, modo de escape), combinados de una forma
+ajustada al caso de uso real.
+
+
+9. OPTIMIZACION FUTURA: BUSQUEDA DEL CENTROIDE MAS CERCANO
+------------------------------------------------------------------
+La parte mas costosa computacionalmente de la COMPRESION (no de la
+descompresion, que es solo lookup de tabla y ya es practicamente
+instantanea) es, para cada bloque, encontrar cual de los K
+centroides del codebook es el mas parecido. En la version actual
+esa busqueda es por fuerza bruta: comparar el bloque contra los K
+centroides uno a uno y quedarse con el de menor distancia.
+
+Complejidad de esta busqueda por fuerza bruta:
+
+    coste_por_imagen = numero_de_bloques * K * D
+
+donde D es la dimension del vector (window_size^D_espacial *
+channels, ver seccion 4). Esto escala mal si se sube K (mas
+patrones = mas precision, pero mas lento) o si D crece (mas
+canales, ventanas mas grandes). Es, con diferencia, la parte del
+sistema con mas margen de mejora, y queda pendiente para una fase
+de optimizacion posterior, una vez el algoritmo funcione
+correctamente en sus tres fases (simple, normalizada, quadtree).
+
+Posibles vias de optimizacion, de mas a menos sencilla de
+implementar:
+
+  - TSVQ (Tree-Structured Vector Quantization): en vez de un
+    codebook plano de K centroides, organizarlo como un arbol
+    binario de decision. La busqueda pasa de compararse contra los
+    K centroides (coste O(K)) a bajar por el arbol (coste
+    O(log K)). Es la optimizacion con mejor relacion esfuerzo /
+    beneficio: con K=256, por ejemplo, supone pasar de 256
+    comparaciones a unas 8 por bloque.
+
+  - Terminacion temprana con desigualdad triangular: si ya se
+    tiene una distancia minima encontrada durante la busqueda, se
+    pueden descartar centroides sin calcular su distancia completa
+    en cuanto se sabe (por geometria) que no pueden mejorar el
+    minimo actual.
+
+  - Paralelizacion / SIMD: cada bloque de la imagen es
+    completamente independiente del resto, por lo que la busqueda
+    se reparte sin ningun problema entre nucleos o se vectoriza con
+    instrucciones SIMD. Muchos procesadores embebidos pensados para
+    uso espacial ya incluyen soporte para esto (o se podria acelerar
+    en FPGA si la mision lo permite).
+
+  - Ajustar K y D al minimo necesario: si un K mas pequeno (menos
+    centroides) ya da la calidad suficiente para la mision, la
+    busqueda se reduce proporcionalmente sin tocar el algoritmo.
+
+Referencia real (para tener una idea de magnitud, medida sobre la
+implementacion actual de la Fase 1, sin ninguna de estas
+optimizaciones, en un unico nucleo generico): comprimir una imagen
+infrarrojo de 4096x4096 con ventana 4x4 y K=256 tarda del orden de
+3-4 segundos por fuerza bruta; descomprimirla tarda menos de una
+decima de segundo. La descompresion, por tanto, nunca es el
+problema; el foco de la optimizacion futura es exclusivamente la
+busqueda de centroides en la compresion.
+
+
+10. FASE 3 EN DETALLE: COMO FUNCIONA REALMENTE EL QUADTREE
+    IMPLEMENTADO
+------------------------------------------------------------------
+Esta seccion documenta, con el nivel de detalle de lo que ya esta
+implementado y probado (no de lo planeado), como funciona el
+esquema multi-resolucion de la Fase 3.
+
+10.1 De un tamaño fijo a un arbol de niveles
+
+    Las Fases 1 y 2 usaban un unico WINDOW_SIZE fijo para toda la
+    imagen. La Fase 3 lo sustituye por una lista ordenada de
+    tamaños, de mayor a menor, cada mitad del anterior para que la
+    subdivision en 4 cuadrantes sea siempre exacta:
+
+        WINDOW_SIZES = {8, 4, 2}   (nivel 0 = raiz, nivel 2 = hoja)
+
+    Cada nivel tiene su PROPIO codebook, entrenado por separado
+    (un centroide de 8x8 no es intercambiable con uno de 4x4: la
+    dimension del vector es distinta). El entrenador genera los
+    tres de una sola ejecucion sobre el mismo corpus, nombrandolos
+    por convencion "<base>_w8.vqcb", "<base>_w4.vqcb",
+    "<base>_w2.vqcb".
+
+10.2 El algoritmo recursivo
+
+    Para cada tile del nivel raiz (el tamaño mas grande) que cubre
+    la imagen, se aplica esta logica, de forma recursiva:
+
+        procesar(x0, y0, nivel):
+            bloque = extraer ventana de tamaño WINDOW_SIZES[nivel]
+                     en la posicion (x0,y0)
+            offset = minimo(bloque);  forma = bloque - offset
+            centroide_mas_cercano = buscar en codebook[nivel]
+            error = error_maximo_por_componente(forma, centroide)
+                    (norma L-infinito, ver seccion 9.1 del
+                     documento de fases — decision tomada tras
+                     comparar experimentalmente con MSE)
+
+            si nivel es la HOJA (el mas pequeño):
+                si error <= umbral[nivel]:
+                    comprimir aqui (offset + codigo Huffman)
+                si no:
+                    modo ESCAPE (valores en crudo, igual que
+                    Fases 1 y 2 — sin perdida)
+            si no (nivel intermedio):
+                si error <= umbral[nivel]:
+                    comprimir aqui, NO subdividir
+                si no:
+                    subdividir en 4 cuadrantes y llamar a
+                    procesar() en cada uno con nivel+1
+
+    Cada nivel tiene su PROPIO umbral de error, independiente de
+    los demas — esto es lo que permite, por ejemplo, exigir mas
+    fidelidad en los bloques grandes (que afectan a mas area de la
+    imagen si se equivocan) y ser mas permisivo en los bloques
+    pequeños (2x2), cuyo impacto visual de un error es minimo al
+    cubrir muy poca superficie.
+
+10.3 Que se transmite: un bit por decision, nunca mas de lo
+     imprescindible
+
+    En los nodos INTERIORES (todos salvo la hoja), se escribe un
+    unico bit antes de decidir nada mas:
+
+        0 = "no subdividir": comprimir aqui mismo. Le siguen el
+            offset (Rice/DPCM, igual que en la Fase 2) y el codigo
+            Huffman del centroide de ESE nivel.
+        1 = "subdividir": no se escribe nada mas en este nodo; se
+            procesa recursivamente cada uno de los 4 cuadrantes.
+
+    En el nivel HOJA (el mas pequeño, donde ya no hay nada a lo
+    que subdividir) se reutiliza EXACTAMENTE el mismo esquema de
+    flag de la Fase 1 (0=escape con valores en crudo, 1=comprimido
+    con offset+Huffman) — no hace falta un bit de subdivision ahi
+    porque no hay ya ninguna subdivision posible.
+
+    Esto significa que la estructura del arbol queda codificada
+    implicitamente en los propios bits de subdivision: el
+    decodificador no necesita que se le diga cuantos bloques hay
+    ni de que tamaño es cada uno — simplemente repite la misma
+    recursion, y en cada nodo el propio flag que lee le dice si
+    debe parar ahi o seguir bajando. No hace falta guardar ningun
+    contador de bloques en la cabecera del fichero.
+
+10.4 La cadena de offset (DPCM) atraviesa niveles distintos sin
+     ningun caso especial
+
+    El "ultimo offset transmitido" (la variable de estado que usa
+    el DPCM de la Fase 2) se actualiza en CUALQUIER nodo que
+    termine comprimiendose, sea cual sea su nivel — un bloque de
+    8x8 sin subdividir y un bloque de 2x2 en la hoja alimentan la
+    misma cadena por igual. Como la recursion visita los nodos
+    siempre en el mismo orden determinista (arriba-izquierda,
+    arriba-derecha, abajo-izquierda, abajo-derecha, en profundidad
+    antes de continuar al siguiente tile raiz) tanto al comprimir
+    como al descomprimir, no hace falta ningun mecanismo adicional
+    para mantener sincronizados encoder y decoder: ambos recorren
+    exactamente el mismo arbol en el mismo orden.
+
+    Los bloques en modo ESCAPE (unicamente posibles en la hoja) NO
+    participan de esta cadena — no transmiten offset, van en
+    crudo, tal como se establecio en la Fase 1.
+
+10.5 Padding: eliminando la limitacion de las Fases 1 y 2
+
+    Como el nivel raiz es mas grande que la ventana unica que se
+    usaba antes, la limitacion de "se descarta el sobrante si la
+    imagen no es multiplo del tamaño de ventana" se nota mas. La
+    Fase 3 la resuelve: antes de comprimir, la imagen se rellena
+    (replicando el ultimo pixel valido de cada fila/columna) hasta
+    que sus dimensiones sean multiplo del tamaño del nivel raiz.
+    Las dimensiones ORIGINALES se guardan en la cabecera del
+    fichero comprimido, y el decodificador recorta el resultado
+    final a ese tamaño, descartando el relleno — que por tanto
+    nunca llega a verse en la imagen final.
+
+10.6 Que modulos NO cambiaron respecto a la Fase 2
+
+    Gracias a que huffman.hpp, vq.hpp, codebook.hpp, escape.hpp y
+    offset_codec.hpp ya operaban sobre vectores de tamaño generico
+    (nunca tuvieron el tamaño de ventana "quemado"), la Fase 3 los
+    reutiliza sin tocar ni una linea. Solo cambiaron: config.hpp
+    (de un WINDOW_SIZE a un array de niveles), trainer.cpp (bucle
+    que entrena un codebook por nivel), encoder.cpp/decoder.cpp
+    (la recursion en si, mas la carga de multiples codebooks), y
+    se añadio un modulo nuevo (multilevel.hpp) para no duplicar la
+    logica de nombrar/cargar los codebooks de cada nivel entre
+    encoder y decoder.
+
+10.7 Resultado validado con datos reales
+
+    Sobre el dataset EuroSAT (25.746 imagenes de entrenamiento,
+    1.255 de test, WINDOW_SIZES={8,4,2}, umbrales de error maximo
+    3/3/5, K=256 por nivel): ratio de compresion medio 2.16:1,
+    PSNR medio 46.22 dB, con una distribucion de ratio marcadamente
+    asimetrica (la mayoria de imagenes entre 1 y 2, pero un
+    subconjunto con mas redundancia espacial alcanzando hasta
+    23:1 sin apenas perdida de calidad) — confirmando que el
+    quadtree efectivamente adapta el nivel de detalle al contenido
+    real de cada imagen, en vez de aplicar una compresion uniforme.
+    El coste de compresion medido fue de 10-13 ms por imagen,
+    dominado por el numero de bloques procesados (mas subdivision
+    en zonas de detalle implica mas busquedas de centroide), nunca
+    por la calidad final obtenida. Ver el analisis completo en
+    fase3/analisis/.

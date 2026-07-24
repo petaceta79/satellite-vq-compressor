@@ -1,0 +1,237 @@
+==================================================================
+FASES DE DESARROLLO
+De version simple a version completa, de forma incremental
+==================================================================
+
+Las tres fases comparten la misma base (formato de imagen con N
+canales configurables, extraccion de bloques, k-means, Huffman) y
+se construyen una sobre otra sin rehacer la arquitectura. Cada
+fase debe quedar funcionando y probada de extremo a extremo antes
+de pasar a la siguiente.
+
+
+------------------------------------------------------------------
+FASE 1 — VERSION SIMPLE (base implementada; modo de escape pendiente)
+------------------------------------------------------------------
+Objetivo: validar el esquema basico VQ + Huffman de punta a punta,
+con el unico refinamiento del modo de escape (los demas quedan
+para las fases 2 y 3).
+
+Incluye:
+  - Formato de imagen propio (VQIM) con canales configurables
+    (1, 3, o N).
+  - Ventana de tamano fijo (sin quadtree, un unico tamano para
+    toda la imagen).
+  - SIN normalizacion: los vectores se comparan y codifican con
+    sus valores de intensidad absolutos, tal cual.
+  - Entrenador: extraccion de bloques + k-means (k-means++) +
+    calculo de frecuencias.
+  - Codificador: busqueda del centroide mas cercano por bloque +
+    codigo Huffman.
+  - Decodificador: Huffman inverso + lookup directo de centroide.
+  - Limitacion aceptada: si la imagen no es multiplo exacto del
+    tamano de ventana, se descarta el sobrante de los bordes (no
+    hay padding todavia).
+
+  - MODO DE ESCAPE (incorporado a esta fase): dado que con pocas
+    imagenes de entrenamiento o escenas muy variadas la mayoria de
+    los bloques pueden no parecerse lo suficiente a ningun
+    centroide, forzarlos igualmente al patron mas cercano
+    destruiria calidad justo donde mas importa. Se anade:
+      - Un umbral de error (parametro del codificador): si la
+        distancia del bloque al centroide mas cercano supera el
+        umbral, el bloque se transmite SIN comprimir.
+      - Un simbolo adicional "ESCAPE" en el alfabeto de Huffman
+        (K+1 simbolos en vez de K), con su propia frecuencia
+        estimada en el entrenamiento. Este simbolo se codifica
+        igual que cualquier otro indice de centroide: si el
+        escape es poco frecuente le toca un codigo corto, si es
+        muy frecuente le toca uno mas largo, sin ningun caso
+        especial en el algoritmo.
+      - Codificacion sin desperdicio: al usar un flujo de bits
+        continuo (no alineado a bytes), justo despues del codigo
+        de escape se escriben los valores en crudo del bloque, bit
+        a bit, con el ancho nativo del sensor (8, 12, 16 bits...).
+        El unico coste extra frente al dato original es el propio
+        codigo Huffman del simbolo de escape (tipicamente pocos
+        bits); los valores crudos no llevan ningun relleno ni
+        cabecera adicional.
+      - El entrenador debe recibir el mismo umbral como parametro,
+        para medir sobre el corpus que porcentaje de bloques lo
+        superarian y asignar asi una frecuencia realista (y por
+        tanto un codigo Huffman de longitud adecuada) al simbolo
+        ESCAPE. Usar un umbral muy distinto entre entrenamiento y
+        compresion no rompe la decodificacion, pero deja de ser
+        optimo en longitud de codigo.
+
+No incluye: offset, normalizacion de rango, DPCM, quadtree, ni
+codebooks posicionales.
+
+Criterio de "hecho": comprimir y descomprimir una imagen de
+prueba, medir PSNR y ratio de compresion, y confirmar visualmente
+que la reconstruccion conserva la estructura general de la escena
+(se acepta efecto de bloques, propio de esta fase). Ademas,
+comprobar con distintos umbrales que la tasa de bloques en escape
+se comporta como se espera (umbral mas estricto -> mas bloques en
+escape -> menos compresion pero menos error; umbral mas permisivo
+-> lo contrario), y que el tamano del fichero comprimido no crece
+de forma desproporcionada en los bloques que van en modo escape.
+
+
+------------------------------------------------------------------
+FASE 2 — NORMALIZACION POR BLOQUE
+------------------------------------------------------------------
+Objetivo: separar la forma del patron de su nivel de brillo
+absoluto, para que el codebook generalice mejor y necesite menos
+centroides para el mismo error.
+
+Cambios sobre la Fase 1:
+  - Antes de comparar/codificar cada bloque, calcular su offset
+    (valor minimo del bloque) y restarlo a todos sus pixeles.
+  - El entrenamiento del codebook (k-means) se hace sobre los
+    vectores YA normalizados, no sobre los valores absolutos.
+  - El codificador, por cada bloque, transmite el PAR
+    (offset, codigo del patron), no solo el codigo.
+  - El decodificador reconstruye cada bloque como:
+        bloque = centroide[codigo] + offset
+  - Codificacion eficiente del offset: en vez de transmitirlo en
+    crudo, aplicar codificacion diferencial (DPCM) respecto al
+    offset del bloque anterior (recorrido raster), y comprimir esa
+    diferencia con Huffman o codificacion de Rice, ya que bloques
+    vecinos suelen tener niveles de brillo parecidos.
+  - (Opcional, valorar si se aborda en esta fase o se deja para
+    mas adelante) Normalizacion de rango ademas del offset
+    (Gain-Shape VQ): dividir por (max - min) del bloque y
+    transmitir tambien esa ganancia. Anade una fuente extra de
+    perdida a controlar.
+
+Se mantiene de la Fase 1: ventana de tamano fijo, sin quadtree
+todavia.
+
+Criterio de "hecho": comparar, sobre las mismas imagenes de
+prueba de la Fase 1, si con el mismo numero de centroides K se
+consigue menor error (mejor PSNR) o, alternativamente, si se
+puede reducir K manteniendo el mismo PSNR que en la Fase 1 (que es
+el resultado esperado: codebook mas eficiente gracias a la
+normalizacion).
+
+
+------------------------------------------------------------------
+FASE 3 — VERSION COMPLETA (quadtree + todo lo anterior)
+------------------------------------------------------------------
+Objetivo: esquema completo con resolucion adaptativa y proteccion
+ante casos atipicos, listo para el caso de uso real.
+
+Cambios sobre la Fase 2:
+  - Esquema multi-escala tipo quadtree: se define un tamano de
+    bloque maximo (ej. 16x16) y uno minimo (ej. 4x4), con un
+    codebook entrenado para cada tamano intermedio.
+  - Para cada region de la imagen, se prueba primero el bloque
+    mas grande contra su codebook correspondiente (ya con
+    normalizacion por offset, heredada de la Fase 2). Si el error
+    de reconstruccion resultante supera el umbral de calidad
+    fijado, el bloque se subdivide en 4 sub-bloques y se repite el
+    proceso con el codebook del tamano inferior, hasta llegar al
+    tamano minimo si hace falta.
+  - Se reutiliza el modo de escape ya introducido en la Fase 1: si
+    incluso al tamano de bloque minimo el error sigue por encima
+    del umbral, el bloque se transmite sin comprimir. La unica
+    diferencia respecto a la Fase 1 es que ahora la decision de
+    escapar se evalua en cada nivel del quadtree, no solo una vez
+    con un tamano de bloque fijo.
+  - Padding en el codificador: la imagen se rellena (por ejemplo
+    replicando el borde) para que sus dimensiones sean multiplo
+    del tamano de bloque mayor, eliminando la limitacion de la
+    Fase 1 de descartar el sobrante; el decodificador recorta el
+    resultado final a las dimensiones originales, que se guardan
+    en la cabecera del fichero comprimido.
+  - (Opcional, evaluar segun resultados de las fases anteriores)
+    Codebooks posicionales: entrenar codebooks distintos segun la
+    franja/zona de la imagen, si el contenido esperado varia lo
+    bastante de forma consistente entre zonas como para
+    justificar la memoria extra.
+
+Se mantiene de la Fase 2: normalizacion por offset (y DPCM) en
+todos los tamanos de bloque del quadtree.
+
+Criterio de "hecho": comprimir imagenes con zonas de distinta
+complejidad (por ejemplo, una mitad homogenea y otra con mucho
+detalle) y comprobar que el quadtree asigna bloques grandes a la
+zona homogenea y bloques pequenos (o modo escape) a la zona
+compleja, mejorando el compromiso compresion/calidad frente a
+usar un unico tamano de bloque fijo (Fase 1 y 2).
+
+
+------------------------------------------------------------------
+RESUMEN DE DEPENDENCIAS ENTRE FASES
+------------------------------------------------------------------
+Fase 1: base minima funcional + modo de escape (umbral de error +
+        simbolo ESCAPE en el alfabeto de Huffman + valores en
+        crudo bit a bit para los bloques que no comprimen bien).
+Fase 2: Fase 1 + normalizacion (offset + DPCM). No depende de
+        nada de la Fase 3.
+Fase 3: Fase 2 + quadtree + padding (+ opcionalmente codebooks
+        posicionales). El modo de escape ya viene heredado de la
+        Fase 1, solo se evalua ahora en cada nivel del quadtree.
+        Depende de que la normalizacion de la Fase 2 ya este
+        funcionando, porque cada nivel del quadtree usa su propio
+        codebook ya normalizado.
+
+Cada fase debe quedar compilando, probada de extremo a extremo, y
+con sus metricas (ratio de compresion, PSNR) documentadas antes de
+empezar la siguiente.
+
+
+------------------------------------------------------------------
+ANALISIS PENDIENTE AL FINALIZAR LAS FASES (no implementar todavia)
+------------------------------------------------------------------
+Ideas a evaluar con datos reales una vez las tres fases esten
+completas y validadas, antes de dar el diseño por cerrado:
+
+9.1 Metrica de error alternativa: maximo por componente en vez
+    de MSE
+
+    El criterio de escape actual (blockMSE, ver escape.hpp) es un
+    ERROR CUADRATICO MEDIO: promedia el error entre todas las
+    componentes del bloque. Esto tiene un punto ciego conocido: un
+    bloque con casi todas sus componentes bien reconstruidas pero
+    UNA sola muy mal puede seguir teniendo un MSE bajo (el resto
+    "compensa" el promedio) y pasar el umbral de compresion, aunque
+    ese unico valor sea muy visible o critico para un analisis
+    posterior (ver el caso NDVI: un solo pixel mal reconstruido en
+    el borde de un parche puede bastar para cruzar un umbral de
+    clasificacion vegetacion viva/muerta).
+
+    Alternativa a evaluar: usar el ERROR MAXIMO por componente
+    (norma L-infinito / distancia de Chebyshev) en vez del MSE
+    (norma L2 promediada) como criterio de escape:
+
+        error_max(bloque, centroide) = max_i |bloque_i - centroide_i|
+
+    en vez de:
+
+        MSE(bloque, centroide) = (1/D) * sum_i (bloque_i - centroide_i)^2
+
+    Con error maximo, ningun componente individual podria salirse
+    de un margen de tolerancia, sin importar como compensen los
+    demas — protege exactamente contra el punto ciego de arriba.
+
+    Contras a medir (no asumir, comprobar con datos reales):
+      - Es un criterio bastante mas estricto en la practica: basta
+        UN componente "dificil" (ej. ruido puntual del sensor) para
+        mandar el bloque entero a escape, aunque el resto encajara
+        perfectamente. Es esperable que dispare la tasa de escape
+        y baje el ratio de compresion medio frente al MSE actual.
+      - Posible alternativa intermedia a considerar tambien: un
+        criterio hibrido (ej. exigir MSE bajo Y ademas error maximo
+        por debajo de un segundo umbral mas permisivo), o usar
+        error maximo solo para decidir el escape pero seguir
+        reportando MSE/PSNR como metrica de calidad general.
+
+    Como evaluarlo: comparar, sobre el mismo conjunto de test y
+    threshold equivalente, la tasa de escape y el ratio de
+    compresion resultantes con MSE vs con error maximo, y si el
+    caso de uso final incluye un analisis cuantitativo tipo NDVI,
+    medir tambien el impacto en la metrica final de ese analisis
+    (no solo en PSNR), tal como se hizo en las pruebas de esta
+    conversacion.
